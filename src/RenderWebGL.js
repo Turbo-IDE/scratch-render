@@ -13,6 +13,7 @@ const Rectangle = require('./Rectangle');
 const PenSkin = require('./PenSkin');
 const RenderConstants = require('./RenderConstants');
 const ShaderManager = require('./ShaderManager');
+const LightingPipeline = require('./lighting/LightingPipeline');
 const SVGSkin = require('./SVGSkin');
 const TextBubbleSkin = require('./TextBubbleSkin');
 const EffectTransform = require('./EffectTransform');
@@ -241,6 +242,13 @@ class RenderWebGL extends EventEmitter {
 
         /** @type {ShaderManager} */
         this._shaderManager = new ShaderManager(gl);
+
+        /**
+         * Lighting pipeline for the Turbo-IDE Lighting extension (renderer.lighting).
+         * Inert until an extension enables it; ported from Turbo-IDE G3 Advanced Studio.
+         * @type {LightingPipeline}
+         */
+        this.lighting = new LightingPipeline(this);
 
         // Texture filtering is texture state, so only update it when the requested mode changes.
         this._textureFilterModes = new WeakMap();
@@ -997,6 +1005,8 @@ class RenderWebGL extends EventEmitter {
         const gl = this._gl;
         this._contextLost = false;
         this._shaderManager = new ShaderManager(gl);
+        // Lighting makes its GL objects on first use; forgetting them is enough.
+        this.lighting.forgetContext();
         this._textureFilterModes = new WeakMap();
         this._regionId = null;
         this._exitRegion = null;
@@ -1020,7 +1030,15 @@ class RenderWebGL extends EventEmitter {
 
         const gl = this._gl;
 
-        twgl.bindFramebufferInfo(gl, null);
+        // With lighting on, the lights are computed first and the scene is drawn into the
+        // pipeline's float target; it composites into the default framebuffer afterwards.
+        // When lighting is off this is exactly the old path.
+        const lit = this.lighting.beginFrame(this._projection, gl.canvas.width, gl.canvas.height);
+        if (lit) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.lighting._targets.sceneFramebuffer);
+        } else {
+            twgl.bindFramebufferInfo(gl, null);
+        }
         gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
         // Context expects pre-multiplied colors.
         gl.clearColor(
@@ -1030,13 +1048,22 @@ class RenderWebGL extends EventEmitter {
             this._backgroundColor4f[3]
         );
         gl.clear(gl.COLOR_BUFFER_BIT);
+        // Lit, the background colour itself takes the light: an empty stage darkens with
+        // the ambient light and shows the torches on it.
+        if (lit) this.lighting.drawBackground(this._backgroundColor4f);
 
         const snapshotRequested = this._snapshotCallbacks.length > 0;
         this._drawThese(this._drawList, ShaderManager.DRAW_MODE.default, this._projection, {
             framebufferWidth: gl.canvas.width,
             framebufferHeight: gl.canvas.height,
-            skipPrivateSkins: snapshotRequested
+            skipPrivateSkins: snapshotRequested,
+            lighting: lit
         });
+        if (lit) {
+            this._doExitDrawRegion();
+            this._regionId = null;
+            this.lighting.endFrame({framebuffer: null});
+        }
         if (snapshotRequested) {
             const snapshot = gl.canvas.toDataURL();
             this._snapshotCallbacks.forEach(cb => cb(snapshot));
@@ -2197,6 +2224,43 @@ class RenderWebGL extends EventEmitter {
     }
 
     /**
+     * Apply the lighting uniforms for one drawable to the current program.
+     * The pipeline's sampler uniforms are bound to texture units 1..n explicitly
+     * (u_skin stays on unit 0, bound by the caller) instead of going through
+     * twgl's texture handling, and the active texture is restored to unit 0.
+     * @param {object} shader The current shader program info.
+     * @param {Drawable} drawable The drawable being drawn.
+     * @private
+     */
+    _setLitUniforms (shader, drawable) {
+        const gl = this._gl;
+        // uniformsFor may bind (and unbind) textures on unit 0 for its flat normal
+        // map; remember the skin texture the caller bound there and put it back.
+        const skinTexture = gl.getParameter(gl.TEXTURE_BINDING_2D);
+        const uniforms = this.lighting.uniformsFor(drawable);
+        const textureUniforms = ['u_litLight', 'u_litDir', 'u_litShadowed', 'u_litSunMask', 'u_litNormal'];
+        const values = {};
+        for (const key in uniforms) {
+            if (!textureUniforms.includes(key)) {
+                values[key] = uniforms[key];
+            }
+        }
+        twgl.setUniforms(shader, values);
+        textureUniforms.forEach((name, index) => {
+            const setter = shader.uniformSetters[name];
+            if (!setter) return;
+            const unit = index + 1;
+            gl.activeTexture(gl.TEXTURE0 + unit);
+            gl.bindTexture(gl.TEXTURE_2D, uniforms[name]);
+            gl.uniform1i(setter.location, unit);
+        });
+        gl.activeTexture(gl.TEXTURE0);
+        if (skinTexture) {
+            gl.bindTexture(gl.TEXTURE_2D, skinTexture);
+        }
+    }
+
+    /**
      * Draw a set of Drawables, by drawable ID
      * @param {Array<int>} drawables The Drawable IDs to draw, possibly this._drawList.
      * @param {ShaderManager.DRAW_MODE} drawMode Draw normally, silhouette, etc.
@@ -2209,6 +2273,7 @@ class RenderWebGL extends EventEmitter {
      * @param {int} opts.framebufferWidth The width of the framebuffer being drawn onto. Defaults to "native" width
      * @param {int} opts.framebufferHeight The height of the framebuffer being drawn onto. Defaults to "native" height
      * @param {boolean} opts.skipPrivateSkins Do not draw private skins.
+     * @param {boolean} opts.lighting Draw lit (scene pass of a lit frame; see draw()).
      * @private
      */
     _drawThese(drawables, drawMode, projection, opts = {}) {
@@ -2261,6 +2326,10 @@ class RenderWebGL extends EventEmitter {
 
             let effectBits = drawable.enabledEffects;
             effectBits &= Object.prototype.hasOwnProperty.call(opts, 'effectMask') ? opts.effectMask : effectBits;
+            const lit = Boolean(opts.lighting) && drawMode === ShaderManager.DRAW_MODE.default;
+            if (lit) {
+                effectBits |= ShaderManager.EXTRA_EFFECT_INFO.lit.mask;
+            }
             const newShader = this._shaderManager.getShader(drawMode, effectBits);
 
             // Manually perform region check. Do not create functions inside a
@@ -2282,6 +2351,9 @@ class RenderWebGL extends EventEmitter {
                 skin.useNearest(drawableScale, drawable) ? gl.NEAREST : gl.LINEAR);
 
             twgl.setUniforms(currentShader, drawable.getUniforms());
+            if (lit) {
+                this._setLitUniforms(currentShader, drawable);
+            }
 
             const skinSizeSetter = currentShader.uniformSetters.u_skinSize;
             if (skinSizeSetter) skinSizeSetter(skin.size);

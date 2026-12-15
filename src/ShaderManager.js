@@ -67,6 +67,11 @@ class ShaderManager {
                 defines.push(`#define ENABLE_${ShaderManager.EFFECTS[index]}`);
             }
         }
+        for (const name in ShaderManager.EXTRA_EFFECT_INFO) {
+            if ((effectBits & ShaderManager.EXTRA_EFFECT_INFO[name].mask) !== 0) {
+                defines.push(`#define ENABLE_${name}`);
+            }
+        }
 
         const definesText = `${defines.join('\n')}\n`;
 
@@ -200,6 +205,26 @@ ShaderManager.EFFECT_INFO = {
         shapeChanges: false
     }
 };
+
+/**
+ * Additional effect bits owned by the renderer itself, never set on a drawable.
+ * Kept far from the drawable effect bits above (community extensions may claim
+ * low bits for their own effects later).
+ */
+ShaderManager.EXTRA_EFFECT_INFO = {
+    // Added by the renderer to every sprite of a lit frame's scene pass (see lighting/LightingPipeline.js).
+    lit: {
+        mask: 1 << 24,
+        shapeChanges: false
+    }
+};
+
+/**
+ * Mask of renderer-owned extra effect bits, computed before anything can extend the table.
+ * @const {int}
+ */
+ShaderManager.OWN_EXTRA_EFFECTS_MASK = Object.keys(ShaderManager.EXTRA_EFFECT_INFO).reduce(
+    (mask, name) => mask | ShaderManager.EXTRA_EFFECT_INFO[name].mask, 0);
 
 /**
  * The name of each supported effect.

@@ -20,6 +20,22 @@ const float epsilon = 1e-3;
 uniform mat4 u_projectionMatrix;
 uniform mat4 u_modelMatrix;
 attribute vec2 a_texCoord;
+
+#ifdef ENABLE_lit
+// Lighting (see lighting/LightingPipeline.js, ported from Turbo-IDE G3 Advanced
+// Studio). The fragment shader shades the sprite's edges from its own alpha,
+// sampled a few pixels either way along the costume's axes; these carry how many
+// framebuffer pixels one whole texture width / height spans on screen, and which
+// way. Adapted from G3: no tiled costumes here, so one step is the whole texture.
+uniform vec2 u_litViewport;
+varying vec2 v_litAxisU;
+varying vec2 v_litAxisV;
+// Where the whole costume's texture coordinates are here (for the normal map), and
+// the sprite's lowest point on screen: an upright sprite in the oblique view
+// stands there.
+varying vec2 v_litUv;
+varying float v_litBase;
+#endif
 #endif
 
 attribute vec2 a_position;
@@ -78,5 +94,20 @@ void main() {
 	#else
 	gl_Position = u_projectionMatrix * u_modelMatrix * vec4(a_position, 0, 1);
 	v_texCoord = a_texCoord;
+
+	#ifdef ENABLE_lit
+	{
+		// Texture u runs against the quad's x (u = 0.5 - x) and v along its y.
+		mat4 litTransform = u_projectionMatrix * u_modelMatrix;
+		v_litAxisU = (litTransform * vec4(-1.0, 0.0, 0.0, 0.0)).xy * u_litViewport * 0.5;
+		v_litAxisV = (litTransform * vec4(0.0, 1.0, 0.0, 0.0)).xy * u_litViewport * 0.5;
+		v_litUv = a_texCoord;
+		float litLow = min(
+			min((litTransform * vec4(-0.5, -0.5, 0.0, 1.0)).y, (litTransform * vec4(0.5, -0.5, 0.0, 1.0)).y),
+			min((litTransform * vec4(-0.5, 0.5, 0.0, 1.0)).y, (litTransform * vec4(0.5, 0.5, 0.0, 1.0)).y)
+		);
+		v_litBase = (litLow * 0.5 + 0.5) * u_litViewport.y;
+	}
+	#endif // ENABLE_lit
 	#endif
 }

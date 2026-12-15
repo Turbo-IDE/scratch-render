@@ -33,6 +33,38 @@ uniform float u_mosaic;
 uniform float u_ghost;
 #endif // ENABLE_ghost
 
+#ifdef ENABLE_lit
+// Lighting (see lighting/LightingPipeline.js, ported from Turbo-IDE G3 Advanced Studio).
+uniform sampler2D u_litLight;  // rgb: light arriving here, from every light
+uniform sampler2D u_litDir;    // xyz: sum of luminance x direction toward each light; w: sum of luminance
+uniform vec2 u_litViewport;    // framebuffer size, pixels
+uniform vec3 u_litAmbient;
+uniform vec3 u_litSky;         // added to edges facing up, taken from edges facing down
+uniform vec3 u_litSun;         // sun / moon colour x intensity: the same everywhere
+uniform vec3 u_litSunDir;      // unit vector toward it
+uniform float u_litSpecular;
+uniform vec4 u_litParams;      // receive (0-1), relief, emission, relief width in pixels
+uniform float u_litLocal;      // how much of the nearby lights reach this sprite (0-1)
+uniform sampler2D u_litShadowed; // the same light as u_litLight, with shadows
+uniform sampler2D u_litSunMask;  // r: how much of the sun is hidden
+uniform float u_litSunShadow;  // 1 if the sun mask was drawn this frame
+uniform float u_litShadow;     // 0 no shadows, 1 per pixel, 2 one value for the whole sprite
+uniform vec2 u_litCenter;      // the sprite's centre in the framebuffer, for 2
+uniform float u_litBack;       // 1 if it lies on the surface, so floating objects shadow it too
+uniform float u_litUpright;    // 1 if it stands on the ground in an oblique view
+uniform float u_litLift;       // how far behind its lowest line an upright sprite takes its light, pixels
+uniform vec3 u_litUp;          // which way the sky is, in the sprite's own frame
+uniform sampler2D u_litNormal; // its costume's normal map (a flat 1x1 when it has none)
+uniform float u_litNormalOn;   // how strongly the normal map bends the light; 0 without one
+uniform float u_litNormalFlip; // -1 for maps whose green points down
+varying vec2 v_litAxisU;
+varying vec2 v_litAxisV;
+varying vec2 v_litUv;
+varying float v_litBase;
+// Height of a (premultiplied) texel for the relief: its coverage, plus its brightness.
+const vec4 kLitHeight = vec4(0.2126 * 0.9, 0.7152 * 0.9, 0.0722 * 0.9, 0.55);
+#endif
+
 #ifdef DRAW_MODE_line
 varying vec4 v_lineColor;
 varying float v_lineThickness;
@@ -192,6 +224,114 @@ void main()
 	gl_FragColor.rgb *= gl_FragColor.a + epsilon;
 
 	#endif // defined(ENABLE_color) || defined(ENABLE_brightness)
+
+	#ifdef ENABLE_lit
+	{
+		// Relief: the sprite is treated as a surface whose height is its coverage plus its own
+		// brightness, so light from the side catches the edges that face it: the outline, and
+		// inside it every bright shape against a darker one (a brick against its mortar).
+		vec3 litNormal = vec3(0.0, 0.0, 1.0);
+		float litBevel = u_litParams.w;
+		if (u_litNormalOn > 0.001) {
+			// A normal map: x along the costume's width, y up it, z out of it -- turned onto the
+			// screen with the costume, so a flipped or rotated sprite is lit the right way round.
+			vec3 litMap = texture2D(u_litNormal, v_litUv).rgb * 2.0 - 1.0;
+			vec2 litRight = v_litAxisU / max(length(v_litAxisU), 1e-3);
+			vec2 litUpward = -v_litAxisV / max(length(v_litAxisV), 1e-3);
+			vec2 litXY = (litMap.x * litRight + litMap.y * u_litNormalFlip * litUpward) * u_litNormalOn * u_litParams.y;
+			litNormal = normalize(vec3(litXY, max(litMap.z, 0.05)));
+		} else if (u_litParams.y > 0.001 && litBevel > 0.5) {
+			float litLenU = max(length(v_litAxisU), 1e-3);
+			float litLenV = max(length(v_litAxisV), 1e-3);
+			vec2 litDirU = v_litAxisU / litLenU;
+			vec2 litDirV = v_litAxisV / litLenV;
+			vec2 litSlope = vec2(0.0);
+			for (int i = 0; i < 2; i++) {
+				// A wide soft shoulder from the outline alone, and a tight rim that also follows the
+				// costume's own light and dark. Brightness only at the tight radius: at the wide one
+				// every small dark detail (a nail, a seam) would echo as a ghost a few pixels away.
+				float litReach = i == 0 ? litBevel : litBevel * 0.3;
+				vec4 litWeights = i == 0 ? vec4(0.0, 0.0, 0.0, 1.0) : kLitHeight;
+				vec2 litDu = vec2(litReach / litLenU, 0.0);
+				vec2 litDv = vec2(0.0, litReach / litLenV);
+				float litGu = dot(texture2D(u_skin, texcoord0 + litDu) - texture2D(u_skin, texcoord0 - litDu), litWeights);
+				float litGv = dot(texture2D(u_skin, texcoord0 + litDv) - texture2D(u_skin, texcoord0 - litDv), litWeights);
+				litSlope += (litGu * litDirU + litGv * litDirV) * (i == 0 ? 0.5 : 0.6);
+			}
+			// Alpha rises going inward, so the surface faces down the slope.
+			litNormal = normalize(vec3(-litSlope * u_litParams.y * 1.6, 1.0));
+		}
+
+		vec2 litUv = gl_FragCoord.xy / u_litViewport;
+		bool litUpright = u_litUpright > 0.5;
+		if (litUpright) {
+			// Standing on the ground: every column takes the light of the ground at its foot, just
+			// inside the patch it stands on, which its own shadows leave alone (Shadows.js).
+			litUv = clamp(vec2(gl_FragCoord.x, v_litBase + u_litLift) / u_litViewport, 0.0, 1.0);
+		}
+		vec3 litArriving = texture2D(u_litLight, litUv).rgb;
+		float litSunVisible = 1.0;
+		if (u_litShadow > 0.5) {
+			// Walls' shadows fall on everything (rgb). Objects standing on the surface shadow
+			// everything too, objects floating above it only what lies on it (u_litBack): both
+			// come as brightnesses in the alpha channels.
+			vec3 litLum = vec3(0.2126, 0.7152, 0.0722);
+			vec2 litAt = u_litShadow > 1.5 && !litUpright ? clamp(u_litCenter / u_litViewport, 0.0, 1.0) : litUv;
+			vec4 litKept = texture2D(u_litShadowed, litAt);
+			float litKeptLum = dot(litKept.rgb, litLum);
+			float litSeen = u_litBack > 0.5 ? litKept.a : texture2D(u_litLight, litAt).a;
+			float litScale = clamp(litSeen / max(litKeptLum, 1e-4), 0.0, 1.0);
+			if (u_litShadow > 1.5) {
+				// One shadow for the whole sprite: how much of the light its centre gets.
+				float litFree = dot(texture2D(u_litLight, litAt).rgb, litLum);
+				litArriving *= clamp(litKeptLum * litScale / max(litFree, 1e-4), 0.0, 1.0);
+			} else {
+				litArriving = litKept.rgb * litScale;
+			}
+			if (u_litSunShadow > 0.5) {
+				vec4 litSunHidden = clamp(texture2D(u_litSunMask, litAt), 0.0, 1.0);
+				litSunVisible = (1.0 - litSunHidden.r) * (u_litBack > 0.5 ?
+					(1.0 - litSunHidden.b) * (1.0 - litSunHidden.g) : 1.0 - litSunHidden.a);
+			}
+		}
+		vec4 litToward = texture2D(u_litDir, litUv);
+		float litLength = length(litToward.xyz);
+		vec3 litL = litLength > 1e-4 ? litToward.xyz / litLength : vec3(0.0, 0.0, 1.0);
+		vec3 litSunDir = u_litSunDir;
+		if (litUpright) {
+			// The light buffers hold directions on the ground (x, north, up); a sprite standing up
+			// faces south, toward the viewer: its own frame is (x, up, south).
+			litL = vec3(litL.x, litL.z, -litL.y);
+			litSunDir = vec3(litSunDir.x, litSunDir.z, -litSunDir.y);
+		}
+		// 1 where one light dominates, toward 0 where lights from all sides cancel out.
+		float litFocus = clamp(litLength / max(litToward.w, 1e-4), 0.0, 1.0);
+		// Lying flat, a surface facing the viewer gets exactly the light under it. Standing up, it
+		// wraps: lit from the front, dim but not black from above or the side, dark from behind.
+		float litFacing = litUpright ?
+			clamp((dot(litNormal, litL) + 0.45) / 1.45, 0.0, 1.0) * 1.25 :
+			min(max(dot(litNormal, litL), 0.0) / max(litL.z, 0.3), 2.2);
+		float litShade = mix(1.0, litFacing, litFocus);
+		vec3 litAmbient = max(u_litAmbient + u_litSky * dot(litNormal, u_litUp) * 1.2, 0.0);
+
+		// A thin sheen where an edge turns toward the light.
+		float litEdge = 1.0 - litNormal.z;
+		vec3 litHalf = normalize(litL + vec3(0.0, 0.0, 1.0));
+		float litSheen = pow(max(dot(litNormal, litHalf), 0.0), 24.0) * litEdge * litFocus * u_litSpecular;
+
+		float litSunFacing = litUpright ?
+			clamp((dot(litNormal, litSunDir) + 0.45) / 1.45, 0.0, 1.0) * 1.25 :
+			min(max(dot(litNormal, litSunDir), 0.0) / max(litSunDir.z, 0.3), 2.2);
+		float litSunSheen = pow(max(dot(litNormal, normalize(litSunDir + vec3(0.0, 0.0, 1.0))), 0.0), 24.0) * litEdge * u_litSpecular;
+
+		vec3 litBase = gl_FragColor.rgb;
+		vec3 litLocal = litArriving * u_litLocal;
+		vec3 litSun = u_litSun * litSunVisible;
+		vec3 litColour = litBase * (litAmbient + litSun * litSunFacing + litLocal * litShade) +
+			(litLocal * litSheen + litSun * litSunSheen) * gl_FragColor.a;
+		gl_FragColor.rgb = mix(litBase, litColour, u_litParams.x) + litBase * u_litParams.z;
+	}
+	#endif // ENABLE_lit
 
 	#ifdef ENABLE_ghost
 	gl_FragColor *= u_ghost;
